@@ -19,6 +19,8 @@ import math
 import mimetypes
 import os
 import re
+import smtplib
+from email.message import EmailMessage
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Annotated
@@ -1459,6 +1461,107 @@ def _chat_boundary_error(request: Request) -> Response | None:
             403,
         )
     return None
+
+
+FEEDBACK_RATE_LIMIT = 3
+FEEDBACK_RATE_WINDOW_SECONDS = 600
+MAX_FEEDBACK_BODY_BYTES = 8192
+_FEEDBACK_EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[A-Za-z]{2,}$")
+
+
+class FeedbackRequest(BaseModel):
+    name: str = Field(default="", max_length=120)
+    email: str = Field(default="", max_length=200)
+    message: str = Field(default="", max_length=4000)
+    source: str = Field(default="", max_length=80)
+    timestamp: str = Field(default="", max_length=64)
+
+
+def _feedback_mail_settings() -> tuple[str, int, bool, str, str, str, str]:
+    url = os.environ.get("MAIL_SMTP_URL", "").strip()
+    user = os.environ.get("MAIL_USER", "").strip()
+    password = os.environ.get("MAIL_PASS", "").strip()
+    sender = os.environ.get("MAIL_FROM", "").strip() or user
+    recipient = os.environ.get("TERRAPOINT_FEEDBACK_TO", "").strip()
+    if not url or not user or not password or not recipient:
+        raise RuntimeError("feedback mail is not configured")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if not host:
+        raise RuntimeError("MAIL_SMTP_URL carries no host")
+    port = parts.port or (465 if parts.scheme.startswith("smtps") else 587)
+    use_ssl = parts.scheme.startswith("smtps") or port == 465
+    return host, port, use_ssl, user, password, sender, recipient
+
+
+def _send_feedback_mail(name: str, email: str, message: str, source: str, sent_at: str) -> None:
+    host, port, use_ssl, user, password, sender, recipient = _feedback_mail_settings()
+    mail = EmailMessage()
+    mail["Subject"] = "Tagasiside Terrapointi veebilehelt"
+    mail["From"] = sender
+    mail["To"] = recipient
+    if _FEEDBACK_EMAIL_RE.match(email):
+        mail["Reply-To"] = email
+    mail.set_content(
+        f"Nimi: {name}\nEmail: {email}\nSõnum: {message}\n\nAllikas: {source}\nAeg: {sent_at}"
+    )
+    client: smtplib.SMTP = (
+        smtplib.SMTP_SSL(host, port, timeout=20) if use_ssl else smtplib.SMTP(host, port, timeout=20)
+    )
+    with client as smtp:
+        if not use_ssl:
+            smtp.starttls()
+        smtp.login(user, password)
+        smtp.send_message(mail)
+
+
+@app.post("/api/feedback", tags=["Tagasiside"])
+async def website_feedback(request: Request):
+    """Saada veebilehe tagasiside e-postiga, ilma välise automatiseerimiseta."""
+    private = {"Cache-Control": "private, no-store"}
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return json_response(
+            {"error": "Päring peab olema JSON-vormingus.", "code": "UNSUPPORTED_MEDIA_TYPE"}, 415, private
+        )
+    if request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+        return json_response(
+            {"error": "Brauseri rist-origin päring ei ole lubatud.", "code": "ORIGIN_FORBIDDEN"}, 403, private
+        )
+    allowed, retry_after = _check_rate_limit(
+        _client_identifier(request), "feedback", FEEDBACK_RATE_LIMIT, FEEDBACK_RATE_WINDOW_SECONDS
+    )
+    if not allowed:
+        return json_response(
+            {"error": "Liiga palju sõnumeid. Proovi hiljem uuesti.", "code": "RATE_LIMITED"},
+            429,
+            {"Retry-After": str(retry_after), **private},
+        )
+    body = await _read_limited_json(request, MAX_FEEDBACK_BODY_BYTES)
+    try:
+        form = FeedbackRequest.model_validate(body)
+    except ValidationError:
+        return json_response({"error": "Vorm ei ole loetav.", "code": "VALIDATION_ERROR"}, 400, private)
+    name = form.name.strip()[:120]
+    email = form.email.strip()[:200]
+    message = form.message.strip()[:4000]
+    if len(name) < 2 or not _FEEDBACK_EMAIL_RE.match(email) or len(message) < 5:
+        return json_response(
+            {"error": "Palun täida nimi, korrektne e-post ja sõnum.", "code": "VALIDATION_ERROR"}, 400, private
+        )
+    sent_at = form.timestamp.strip()[:64] or datetime.now(timezone.utc).isoformat()
+    try:
+        await asyncio.to_thread(
+            _send_feedback_mail, name, email, message, form.source.strip()[:80], sent_at
+        )
+    except Exception:
+        logger.exception("feedback mail failed")
+        return json_response(
+            {"error": "Sõnumit ei õnnestunud saata. Kirjuta palun otse e-postile.", "code": "MAIL_FAILED"},
+            502,
+            private,
+        )
+    return json_response({"ok": True}, 200, private)
 
 
 @app.get("/api/health")
